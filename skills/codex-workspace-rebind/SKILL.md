@@ -5,197 +5,149 @@ description: Rebind Codex global state and saved thread metadata after a project
 
 # Codex Workspace Rebind
 
-Repair stale Codex path bindings after moving a workspace. Keep the mechanism visible so the replacement scope can be reviewed before execution.
-
-## Safety Contract
-
-- Obtain absolute `OLD_PATH` and `NEW_PATH` values.
-- Run from a workspace outside `OLD_PATH`.
-- Close every thread rooted at `OLD_PATH`; never rewrite an open session.
-- Select sessions only when parsed `session_meta.payload.cwd` exactly equals `OLD_PATH`. Ignore diagnostic text and command history when choosing targets.
-- Update only global workspace keys that already contain `OLD_PATH`. Never register `NEW_PATH` in an unaffected key.
-- Treat paths as fixed strings, preserve unrelated state, and stop on malformed or ambiguous input.
-- Do not edit SQLite, delete sessions, or run destructive Git commands.
-
-## Procedure
-
-1. Set `OLD_PATH` and `NEW_PATH` to absolute paths.
-2. Review and run the complete Bash block below. Do not run it as zsh.
-3. Keep the printed `/tmp` backups until verification succeeds.
-4. Restart Codex, reopen the project/thread, and confirm no stale-cwd warning appears.
+Quit Codex and other writers. Set `OLD_PATH` and `NEW_PATH` to canonical
+absolute paths. If the user requested a move and `NEW_PATH` does not exist,
+run this from outside the old workspace.
 
 ```bash
-set -euo pipefail
-
-: "${OLD_PATH:?Set OLD_PATH}"
-: "${NEW_PATH:?Set NEW_PATH}"
-
-case "$OLD_PATH" in /*) ;; *) echo "OLD_PATH must be absolute" >&2; exit 2;; esac
-case "$NEW_PATH" in /*) ;; *) echo "NEW_PATH must be absolute" >&2; exit 2;; esac
-test "$OLD_PATH" != "$NEW_PATH" || { echo "paths must differ" >&2; exit 2; }
-
-case "$PWD" in
-  "$OLD_PATH"|"$OLD_PATH"/*)
-    echo "run from outside OLD_PATH" >&2
-    exit 2
-    ;;
-esac
-
-for required in jq perl rg; do
-  command -v "$required" >/dev/null 2>&1 || {
-    echo "missing required command: $required" >&2
-    exit 2
-  }
-done
-
-NEEDS_MOVE=false
-if test -e "$OLD_PATH" && test -e "$NEW_PATH"; then
-  echo "both paths exist; refusing ambiguous move" >&2
-  exit 1
-elif test -e "$OLD_PATH"; then
-  NEEDS_MOVE=true
-elif ! test -e "$NEW_PATH"; then
-  echo "neither path exists" >&2
-  exit 1
-fi
-
-GLOBAL="$HOME/.codex/.codex-global-state.json"
-SESSIONS_DIR="$HOME/.codex/sessions"
-SESSION_FILES=()
-
-if test -d "$SESSIONS_DIR"; then
-  while IFS= read -r -d '' candidate; do
-    jq -c . "$candidate" >/dev/null || {
-      echo "invalid JSONL candidate: $candidate" >&2
-      exit 1
-    }
-    if jq -e --arg old "$OLD_PATH" \
-      'select(.type == "session_meta" and .payload.cwd == $old)' \
-      "$candidate" >/dev/null; then
-      SESSION_FILES+=("$candidate")
-    fi
-  done < <(rg -l -0 --hidden --no-ignore -F -- "$OLD_PATH" "$SESSIONS_DIR" || true)
-fi
-
-GLOBAL_AFFECTED=false
-GLOBAL_HAD_SAVED=false
-GLOBAL_HAD_ACTIVE=false
-GLOBAL_HAD_LABEL=false
-
-if test -f "$GLOBAL"; then
-  jq empty "$GLOBAL" >/dev/null
-  GLOBAL_HAD_SAVED=$(jq -r --arg old "$OLD_PATH" \
-    '((.["electron-saved-workspace-roots"] // []) | index($old)) != null' "$GLOBAL")
-  GLOBAL_HAD_ACTIVE=$(jq -r --arg old "$OLD_PATH" \
-    '((.["active-workspace-roots"] // []) | index($old)) != null' "$GLOBAL")
-  GLOBAL_HAD_LABEL=$(jq -r --arg old "$OLD_PATH" \
-    '((.["electron-workspace-root-labels"] // {}) | has($old))' "$GLOBAL")
-
-  if test "$GLOBAL_HAD_LABEL" = true && jq -e \
-    --arg old "$OLD_PATH" --arg new "$NEW_PATH" '
-      (.["electron-workspace-root-labels"] // {}) as $labels |
-      ($labels | has($new)) and ($labels[$old] != $labels[$new])
-    ' "$GLOBAL" >/dev/null; then
-    echo "conflicting labels exist for old and new paths" >&2
-    exit 1
-  fi
-
-  if test "$GLOBAL_HAD_SAVED" = true || \
-     test "$GLOBAL_HAD_ACTIVE" = true || \
-     test "$GLOBAL_HAD_LABEL" = true; then
-    GLOBAL_AFFECTED=true
-  fi
-fi
-
-if command -v lsof >/dev/null 2>&1; then
-  for ((i = 0; i < ${#SESSION_FILES[@]}; i++)); do
-    f=${SESSION_FILES[$i]}
-    if lsof -t "$f" >/dev/null 2>&1; then
-      echo "close open target session: $f" >&2
-      exit 1
-    fi
-  done
-fi
-
-TARGETS=()
-test "$GLOBAL_AFFECTED" = false || TARGETS+=("$GLOBAL")
-for ((i = 0; i < ${#SESSION_FILES[@]}; i++)); do
-  TARGETS+=("${SESSION_FILES[$i]}")
-done
-
-if test "${#TARGETS[@]}" -eq 0; then
-  test "$NEEDS_MOVE" = false || mv "$OLD_PATH" "$NEW_PATH"
-  test ! -e "$OLD_PATH"
-  test -e "$NEW_PATH"
-  echo "filesystem ready; no stale Codex bindings found"
-  exit 0
-fi
-
-TS="$(date +%Y%m%d-%H%M%S)-$$"
-for f in "${TARGETS[@]}"; do
-  safe_name=$(printf '%s' "$f" | sed 's|/|__|g')
-  backup="/tmp/${safe_name}.bak.${TS}"
-  cp -p "$f" "$backup"
-  echo "backup: $f -> $backup"
-done
-
-test "$NEEDS_MOVE" = false || mv "$OLD_PATH" "$NEW_PATH"
-
-for ((i = 0; i < ${#SESSION_FILES[@]}; i++)); do
-  f=${SESSION_FILES[$i]}
-  OLD_PATH="$OLD_PATH" NEW_PATH="$NEW_PATH" \
-    perl -0pi -e 's/\Q$ENV{OLD_PATH}\E/$ENV{NEW_PATH}/g' "$f"
-done
-
-if test "$GLOBAL_AFFECTED" = true; then
-  TMP=$(mktemp "${GLOBAL}.tmp.XXXXXX")
-  trap 'rm -f "$TMP"' EXIT
-  jq --arg old "$OLD_PATH" --arg new "$NEW_PATH" '
-    def rebind_array:
-      if index($old) == null then .
-      elif index($new) != null then map(select(. != $old))
-      else map(if . == $old then $new else . end)
-      end;
-    if ((.["electron-saved-workspace-roots"] // []) | index($old)) != null
-      then .["electron-saved-workspace-roots"] |= rebind_array else . end |
-    if ((.["active-workspace-roots"] // []) | index($old)) != null
-      then .["active-workspace-roots"] |= rebind_array else . end |
-    if ((.["electron-workspace-root-labels"] // {}) | has($old)) then
-      .["electron-workspace-root-labels"] as $labels |
-      if ($labels | has($new))
-        then .["electron-workspace-root-labels"] = ($labels | del(.[$old]))
-        else .["electron-workspace-root-labels"] =
-          (($labels + {($new): $labels[$old]}) | del(.[$old]))
-      end
-    else . end
-  ' "$GLOBAL" > "$TMP"
-  mv "$TMP" "$GLOBAL"
-  trap - EXIT
-fi
-
-if test "$GLOBAL_AFFECTED" = true; then
-  jq empty "$GLOBAL" >/dev/null
-  test "$GLOBAL_HAD_SAVED" = false || jq -e --arg new "$NEW_PATH" \
-    '.["electron-saved-workspace-roots"] | index($new)' "$GLOBAL" >/dev/null
-  test "$GLOBAL_HAD_ACTIVE" = false || jq -e --arg new "$NEW_PATH" \
-    '.["active-workspace-roots"] | index($new)' "$GLOBAL" >/dev/null
-  test "$GLOBAL_HAD_LABEL" = false || jq -e --arg new "$NEW_PATH" \
-    '.["electron-workspace-root-labels"] | has($new)' "$GLOBAL" >/dev/null
-fi
-
-for ((i = 0; i < ${#SESSION_FILES[@]}; i++)); do
-  f=${SESSION_FILES[$i]}
-  jq -c . "$f" >/dev/null
-  ! rg -q -F -- "$OLD_PATH" "$f" || {
-    echo "old path remains in target session: $f" >&2
-    exit 1
-  }
-  jq -e --arg new "$NEW_PATH" \
-    'select(.type == "session_meta" and .payload.cwd == $new)' \
-    "$f" >/dev/null
-done
-
-test ! -e "$OLD_PATH"
-test -e "$NEW_PATH"
-echo "workspace rebind completed and verified"
+mv "$OLD_PATH" "$NEW_PATH"
 ```
+
+The rebind updates global roots and labels, plus active sessions whose
+startup cwd matches `OLD_PATH` exactly. [Codex resumes from the latest
+settings owned by the thread](https://github.com/openai/codex/blob/f3db17136230eb1613c06906ee78aa6c13619c9f/codex-rs/app-server/src/request_processors/thread_processor.rs#L4511-L4566),
+so the script updates those settings using the header's thread `id`.
+Historical entries retain their original paths.
+
+Preview in Bash with jq 1.6+. Both directories may exist. Review the targets,
+then rerun with `APPLY=1` to apply.
+
+```bash
+(
+set -euo pipefail
+old=${OLD_PATH:?}; new=${NEW_PATH:?}
+home=${CODEX_HOME:-"$HOME/.codex"}
+fail() { echo "$*" >&2; exit 1; }
+for path in "$old" "$new"; do
+  [[ $path == /* && $path != */ && ! -L $path ]] || fail "invalid path: $path"
+done
+[[ $old != "$new" && $new != "$old"/* && $old != "$new"/* ]] || fail "overlapping paths"
+[[ -d $new ]] || fail "NEW_PATH must be an existing directory"
+[[ -d $home && $home == /* && ! -L $home/sessions ]] || fail "check CODEX_HOME"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/rebind.XXXXXXXX")
+tmp=
+trap 'if [[ -n $tmp ]]; then rm -f "$tmp"; fi; rm -rf "$work"' EXIT
+args=(--arg old "$old" --arg new "$new")
+filters='
+  def roots:
+    if . == null then .
+    elif type != "array" or any(.[]; type != "string") then error("invalid roots")
+    else index($old) as $i |
+      (if $i != null and index($new) == null then .[$i] = $new else . end) |
+      map(select(. != $old)) end;
+  def binding:
+    (if .cwd == $old then .cwd = $new else . end) |
+    if has("runtime_workspace_roots") then .runtime_workspace_roots |= roots else . end;
+'
+global=.codex-global-state.json
+(
+  cd "$home"
+  if [[ -f $global ]]; then printf '%s\0' "$global"; fi
+  if [[ -d sessions ]]; then find sessions -name '*.jsonl' -print0; fi
+) > "$work/files"
+
+targets=()
+while IFS= read -r -d '' rel; do
+  f="$home/$rel"
+  [[ -f $f && ! -L $f ]] || fail "invalid file: $f"
+  out="$work/${#targets[@]}"
+  if [[ $rel == "$global" ]]; then
+    jq -s "${args[@]}" "$filters"'
+      if length != 1 or (.[0]|type) != "object" then error("invalid state") else . end |
+      .[0] | . as $before |
+      reduce ["electron-saved-workspace-roots","active-workspace-roots"][] as $k
+        (.; if has($k) then .[$k] |= roots else . end) |
+      (if has("local-projects") then .["local-projects"][] |=
+        (if has("rootPaths") then .rootPaths |= roots else . end) else . end) |
+      "electron-workspace-root-labels" as $k |
+      (if (.[$k] // {} | has($old)) then
+         if (.[$k]|has($new)) and .[$k][$new] != .[$k][$old]
+         then error("conflicting labels") else . end |
+         .[$k][$new] = .[$k][$old] | del(.[$k][$old])
+       else . end) | select(. != $before)
+    ' "$f" > "$out"
+    [[ -s $out ]] || continue
+  else
+    # Count physical lines, retaining just the header and last owned update.
+    jq -Rn "${args[@]}" "$filters"'
+      reduce inputs as $raw ({n:0};
+        .n += 1 | ($raw | fromjson) as $r |
+        if .n == 1 then
+          if $r.type != "session_meta" then error("missing header") else . end |
+          if $r.payload.cwd != $old then halt else . end |
+          .header = $r | .owner = $r.payload.id
+        elif $r.type == "session_meta" then error("multiple headers")
+        elif $r.type == "event_msg" and $r.payload.type == "thread_settings_applied"
+             and (.owner|type) == "string" and .owner != "" and $r.payload.thread_id == .owner
+        then .latest = $r | .line = (.n|tostring)
+        else . end) |
+      select(.header) | {"1": (.header | .payload |= binding)} +
+      (if .latest then (.latest | .payload.thread_settings |= binding) as $updated |
+         if $updated != .latest then {(.line): $updated} else {} end
+       else {} end)
+    ' "$f" > "$work/edits"
+    [[ -s $work/edits ]] || continue
+    # Pass every other line through raw, including CRLF and missing final LF.
+    jq -Rjn --slurpfile edits "$work/edits" '
+      foreach inputs as $raw (0; .+1;
+        (if . > 1 then "\n" else empty end),
+        ($edits[0][tostring] as $edit | if $edit then
+           ($edit|tojson), (if $raw|endswith("\r") then "\r" else empty end)
+         else $raw end))
+    ' "$f" > "$out"
+    if [[ -z $(tail -c 1 "$f") ]]; then printf '\n' >> "$out"; fi
+    jq -Rne --slurpfile edits "$work/edits" '
+      reduce inputs as $raw ({n:0, left:$edits[0]};
+        .n += 1 | (.n|tostring) as $i |
+        if .left[$i] == ($raw|fromjson) then del(.left[$i]) else . end) |
+      .left == {}
+    ' "$out" >/dev/null
+  fi
+  if command -v lsof >/dev/null && lsof -t "$f" >/dev/null; then fail "open: $f"; fi
+  cksum < "$f" > "$out.sum"
+  targets+=("$rel")
+  printf 'target: %s\n' "$f"
+done < "$work/files"
+
+echo "targets: ${#targets[@]}"
+[[ ${APPLY:-0} == 1 && ${#targets[@]} -gt 0 ]] || exit 0
+
+backup=$(mktemp -d "${TMPDIR:-/tmp}/codex-rebind-XXXXXXXX")
+echo "backup: $backup"
+for ((i=0; i<${#targets[@]}; i++)); do
+  rel=${targets[$i]}
+  mkdir -p "$(dirname "$backup/$rel")"
+  cp -p "$home/$rel" "$backup/$rel"
+  cksum < "$backup/$rel" | cmp "$work/$i.sum" -
+done
+
+for ((i=0; i<${#targets[@]}; i++)); do
+  rel=${targets[$i]}
+  f="$home/$rel"
+  cmp "$backup/$rel" "$f"
+  tmp=$(mktemp "$f.XXXXXXXX")
+  cp -p "$f" "$tmp"
+  cat "$work/$i" > "$tmp"
+  mv "$tmp" "$f"
+  tmp=
+  cmp "$work/$i" "$f"
+done
+echo "workspace rebind completed and verified"
+)
+```
+
+Keep the backup until you restart Codex and verify the reopened thread's
+cwd and roots. If interrupted, close Codex and restore affected files from
+their relative paths in the backup. Never edit SQLite, delete sessions or
+change Git state.
